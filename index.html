@@ -190,6 +190,12 @@ h2 .green{color:var(--green)}
 .form-group textarea{resize:vertical;min-height:100px}
 .form-submit{width:100%;background:linear-gradient(135deg,var(--gold),#a8831e);color:#21201B;font-family:'Barlow Condensed',sans-serif;font-weight:800;letter-spacing:3px;text-transform:uppercase;font-size:15px;padding:18px;border:none;border-radius:6px;cursor:pointer;transition:all 0.25s;margin-top:8px}
 .form-submit:hover{transform:translateY(-2px);box-shadow:0 12px 36px rgba(201,168,76,0.4)}
+.form-submit:disabled{opacity:0.7;cursor:not-allowed;transform:none;box-shadow:none}
+.pay-divider{border:none;border-top:1px solid rgba(33,32,27,0.1);margin:36px 0 28px}
+.pay-note{font-size:13px;color:var(--muted);line-height:1.6;margin:-16px 0 20px}
+.pay-status{font-size:13px;line-height:1.6;margin-top:14px;min-height:1em}
+.pay-status.ok{color:var(--green)}
+.pay-status.err{color:#b91c1c}
 
 /* FOOTER */
 footer{background:var(--dark);border-top:1px solid rgba(33,32,27,0.08);padding:60px 4% 30px;width:100%;overflow-x:hidden}
@@ -921,6 +927,24 @@ footer{background:var(--dark);border-top:1px solid rgba(33,32,27,0.08);padding:6
         </div>
         <button type="submit" class="form-submit">Start Your Supply Conversation →</button>
       </form>
+
+      <hr class="pay-divider">
+      <h3 style="font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:24px;text-transform:uppercase;letter-spacing:2px;margin-bottom:28px;color:var(--gold)">Make a Payment</h3>
+      <p class="pay-note">Paying against a quote or invoice? Enter the amount and your reference number. Payments are processed securely by Razorpay.</p>
+      <form id="payForm" onsubmit="handlePayment(event)">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Amount (₹) *</label>
+            <input type="number" id="p-amount" placeholder="e.g. 25000" min="1" step="0.01" required>
+          </div>
+          <div class="form-group">
+            <label>Invoice / Quote Ref.</label>
+            <input type="text" id="p-ref" placeholder="e.g. INV-1042" maxlength="40">
+          </div>
+        </div>
+        <button type="submit" class="form-submit" id="payBtn">Pay Securely →</button>
+        <div class="pay-status" id="payStatus" role="status" aria-live="polite"></div>
+      </form>
     </div>
   </div>
 </section>
@@ -973,6 +997,7 @@ footer{background:var(--dark);border-top:1px solid rgba(33,32,27,0.08);padding:6
   </div>
 </footer>
 
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <script>
 // Silica spec table data. HDS-G figures are sourced from the current product brochure.
 const specData = {
@@ -1081,6 +1106,104 @@ function handleSubmit(e){
     btn.style.color = '#fff'
     btn.disabled = false
   })
+}
+
+// Razorpay Standard Checkout
+const PAY_LABEL = 'Pay Securely →'
+
+function setPayStatus(msg, type){
+  const el = document.getElementById('payStatus')
+  el.textContent = msg
+  el.className = 'pay-status' + (type ? ' ' + type : '')
+}
+
+function resetPayBtn(){
+  const btn = document.getElementById('payBtn')
+  btn.textContent = PAY_LABEL
+  btn.disabled = false
+}
+
+async function handlePayment(e){
+  e.preventDefault()
+  const btn = document.getElementById('payBtn')
+  const rupees = parseFloat(document.getElementById('p-amount').value)
+  const ref = document.getElementById('p-ref').value.trim()
+  const amount = Math.round(rupees * 100) // paise
+
+  if (!Number.isFinite(amount) || amount < 100){
+    setPayStatus('Please enter an amount of at least ₹1.', 'err')
+    return
+  }
+  if (typeof Razorpay === 'undefined'){
+    setPayStatus('Payment service could not load. Please check your connection and refresh the page.', 'err')
+    return
+  }
+
+  btn.textContent = 'Starting payment...'
+  btn.disabled = true
+  setPayStatus('')
+
+  let order
+  try {
+    const res = await fetch('/api/create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amount, currency: 'INR', receipt: ref || undefined })
+    })
+    order = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(order.error || 'Could not start payment')
+  } catch (err) {
+    setPayStatus('✗ ' + err.message + '. Please try again.', 'err')
+    resetPayBtn()
+    return
+  }
+
+  let paymentFailed = false
+  const rzp = new Razorpay({
+    key: order.key_id,
+    order_id: order.order_id,
+    amount: order.amount,
+    currency: order.currency,
+    name: 'Ecosil India Pvt. Ltd.',
+    description: ref ? 'Payment for ' + ref : 'Payment to Ecosil India',
+    notes: ref ? { reference: ref } : {},
+    theme: { color: '#B08A3E' },
+    handler: async function(response){
+      btn.textContent = 'Verifying payment...'
+      try {
+        const res = await fetch('/api/verify-payment', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_payment_id: response.razorpay_payment_id,
+            razorpay_signature: response.razorpay_signature
+          })
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data.success) throw new Error(data.error || 'Payment verification failed')
+        setPayStatus('✓ Payment successful. Payment ID: ' + response.razorpay_payment_id + '. Please keep this for your records.', 'ok')
+        document.getElementById('payForm').reset()
+      } catch (err) {
+        setPayStatus('✗ ' + err.message + '. If money was deducted, please contact us with Payment ID ' + response.razorpay_payment_id + '.', 'err')
+      }
+      resetPayBtn()
+    },
+    modal: {
+      ondismiss: function(){
+        if (!paymentFailed) setPayStatus('Payment cancelled. You have not been charged.', 'err')
+        resetPayBtn()
+      }
+    }
+  })
+
+  rzp.on('payment.failed', function(response){
+    paymentFailed = true
+    const reason = (response.error && response.error.description) || 'Payment failed'
+    setPayStatus('✗ ' + reason + '. You can try again.', 'err')
+  })
+
+  rzp.open()
 }
 
 // Counter animation
